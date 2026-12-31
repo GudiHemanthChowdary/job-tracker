@@ -16,6 +16,13 @@
   box-sizing: border-box;
 }
 
+/* `hidden` has to win over the display rules below. Without this line,
+   .who { display: flex } keeps the header controls on screen while logged out,
+   because a class rule beats the browser's default [hidden] styling. */
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0;
   background: var(--bg);
