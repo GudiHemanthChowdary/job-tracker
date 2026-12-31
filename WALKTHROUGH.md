@@ -15,9 +15,13 @@ they apply to: company, role, where they found it, the date, a deadline, notes.
 Each application has a status, and every status change is stored, so you can see
 that Zoho went applied to screening to interview over three weeks.
 
-It is a backend only: a JSON API. The UI is FastAPI's built-in `/docs` page. That
-was deliberate. The point of the project is the server side: a database, login,
-tokens, access control and tests.
+It is a backend and a small frontend. The backend is a JSON API: a database,
+login, tokens, access control and tests. The frontend is one page of plain HTML,
+CSS and JavaScript served by that same app, so a reviewer can sign up and click
+through it instead of reading `curl` examples. It started as a backend only, with
+FastAPI's `/docs` page as the client; the page at `/` was added for the same
+reason the README exists, so the project can be seen working rather than only
+described.
 
 Three rules the code follows everywhere:
 
@@ -47,6 +51,11 @@ HTTP response
 ```
 
 `app/config.py` and `app/security.py` are used from several of those places.
+
+The page itself is three static files in `app/static/`. `GET /` returns
+`index.html`; the browser then fetches `/static/style.css` and `/static/app.js`,
+and every button on the page calls the API with `fetch`, so the path above runs
+once per click.
 
 ---
 
@@ -259,10 +268,16 @@ application along is the most common action in the app and it has a side effect
 (the history row). A separate endpoint makes that side effect obvious in the API
 and keeps `PATCH` a plain field edit.
 
-### `app/main.py` (47 lines)
+### `app/main.py` (52 lines)
 
-Creates the app, includes the two routers, serves the landing page, and defines
-`/health`.
+Creates the app, includes the two routers, mounts the static folder, serves the
+page at `/`, and defines `/health`.
+
+`app.mount("/static", StaticFiles(directory=...))` is what makes `/static/app.js`
+a real URL. FastAPI only serves what is routed, so the folder has to be mounted;
+a mounted `StaticFiles` directory is the standard way. `GET /` still returns
+`index.html` by hand, so the app lives at the root instead of at
+`/static/index.html`.
 
 The `lifespan` function runs `Base.metadata.create_all(bind=engine)` on startup,
 which creates any missing tables. For a project this size that is fine. For a
@@ -274,10 +289,9 @@ database would be silently ignored.
 uptime checkers need an endpoint that answers cheaply, and because it is the
 first thing I check when a deployment misbehaves.
 
-### `app/static/index.html`
+### `app/static/index.html`, `app/static/app.js`, `app/static/style.css`
 
-A small landing page, so the deployed URL shows something readable in a browser
-instead of raw JSON. No JavaScript, no build step.
+The frontend. Section 6 goes through it.
 
 ### `tests/conftest.py` (67 lines)
 
@@ -390,9 +404,72 @@ For a browser-only app on one domain with server-rendered pages, sessions in
 cookies with `HttpOnly` and `SameSite` are the safer default, and I would say so
 in an interview rather than pretend JWT is always better.
 
+Now that there is a frontend, that caveat is not hypothetical: the client *is* a
+browser, and the token sits in `localStorage`, where any script on the page could
+read it. Section 6 is what that gives up and what the cookie version would need.
+
 ---
 
-## 6. Why the ownership check matters
+## 6. The frontend: one page, no framework
+
+Three files in `app/static/`, served by the same FastAPI app, so the page and the
+API share an origin: no second deployment, no CORS headers, and
+`fetch("/applications")` simply works.
+
+### `index.html` (about 110 lines)
+
+Structure only: a header, an error banner, a login/signup section, and an app
+section with the add form and the list. Both sections start hidden with the
+`hidden` attribute and the JavaScript unhides the right one. `#banner`, `#empty`
+and `#list` are the empty elements it writes into.
+
+Two small decisions worth knowing:
+
+- `<meta name="viewport">` is what makes the page readable on a phone. Without
+  it, a phone renders the desktop layout zoomed out.
+- The fields carry `minlength` and `maxlength` matching the Pydantic rules. That
+  is convenience, not security: the server still validates, because anyone can
+  delete an attribute in devtools.
+
+### `app.js` (about 400 lines)
+
+Read it in four parts:
+
+1. **`api(path, options)`** - the only place that calls `fetch`. It adds the
+   `Authorization: Bearer` header, turns a non-2xx response into a thrown `Error`
+   carrying a sentence from the API, and on a 401 clears the token and shows the
+   login form. Every other function goes through it, so "what happens when the
+   token expires" is answered in one place.
+2. **`readError(response)`** - FastAPI sends `{"detail": "Email already
+   registered"}` for a 400 and a list of field errors for a 422. This turns
+   either shape into one line a person can read.
+3. **Rendering** - `renderList()` builds the list from `state.applications` with
+   `document.createElement` and `textContent`. There is no `innerHTML` anywhere,
+   which is the frontend half of not being injectable. The status pill class comes
+   from the six known statuses, never from free text.
+4. **The buttons** - `moveStatus()` sends `PATCH /applications/{id}/status` and
+   reloads the list, so the filter and the count stay correct. `toggleHistory()`
+   fetches `GET /applications/{id}/history` the first time it is opened and keeps
+   it in a `Map`, so closing and reopening does not hit the API again.
+
+`NEXT_STATUS = {applied: screening, screening: interview, interview: offer}` is
+the "move it along" rule. It is a deliberate copy of the statuses in `schemas.py`
+rather than something clever fetched from the server: two copies of six words are
+cheaper to read than an endpoint that returns them.
+
+### `style.css` (about 300 lines)
+
+Mobile first: the base layout is one column, and one
+`@media (min-width: 34rem)` turns the add form into two columns. System font
+stack, no webfont, no CDN. One class per status for the coloured pill.
+
+### What the page deliberately does not do
+
+No routing, no state library, no optimistic updates, no pagination. After a change
+it reloads the list and re-renders it whole. For a few dozen applications that is
+simpler, and it cannot drift out of sync with the server.
+
+## 7. Why the ownership check matters
 
 This bug has a name: **IDOR**, insecure direct object reference. The endpoint
 takes an id from the URL and returns whatever has that id. If the query is
@@ -423,7 +500,7 @@ unchanged afterwards.
 
 ---
 
-## 7. What the tests prove, and what they do not
+## 8. What the tests prove, and what they do not
 
 They prove the auth flow, the token checks, the CRUD behaviour, and the ownership
 rule, all through the real HTTP layer with a real (in-memory) database. That is
@@ -437,7 +514,7 @@ purpose, because "90% coverage" is not the same as "the security rule is tested"
 
 ---
 
-## 8. Deployment: what changes on a server
+## 9. Deployment: what changes on a server
 
 Nothing in the code changes. Three things differ:
 
@@ -460,17 +537,13 @@ because it needs no server, and the code is identical for both - the connection
 string is the only difference. That is also my honest answer to "would you use
 SQLite in production".
 
-## 9. Interview questions, with answers
+## 10. Interview questions, with answers
 
 The questions this project invites, in the order they usually arrive. Answers are
 written the way I would say them out loud.
 
 **"Walk me through the project."**
-It is a FastAPI backend for tracking job applications. Postgres-ready SQLAlchemy
-models for users, applications and status history, JWT login, and every endpoint
-scoped to the logged-in user. It has 30 pytest tests, including one per verb
-proving a second user cannot touch the first user's records, and it is deployed
-on Render.
+It is a FastAPI backend for tracking job applications, with a small frontend served by the same app. Postgres-ready SQLAlchemy models for users, applications and status history, JWT login, and every endpoint scoped to the logged-in user. It has 32 pytest tests, including one per verb proving a second user cannot touch the first user's records, and it is deployed on Render.
 
 **"Why FastAPI?"**
 It validates request bodies from type hints, generates the OpenAPI docs
@@ -501,10 +574,30 @@ try billions a second. bcrypt has a work factor that makes each guess expensive
 and includes a salt, so the same password hashes differently for two users.
 
 **"Why JWT and not sessions?"**
-Covered above in section 5: the client is an API client rather than a browser
-page, no server-side session store, any instance can verify a token. The cost is
-that logout and revocation are hard, and I would use cookies plus sessions for a
-server-rendered app.
+Covered in section 5: no server-side session store, any instance can verify a
+token, and the same token works for a script and for the page. The cost is that
+logout and revocation are hard, and the browser side now keeps that token in
+`localStorage`, which is the trade-off section 6 is about.
+
+**"Where is the token stored, and what does that give up?"**
+In `localStorage`, sent as a bearer header on every request. What it gives up:
+JavaScript can read it, so an XSS bug means a stolen token, and "log out" only
+deletes it from that browser while the token stays valid until it expires. The
+mitigation in the code is that server data is only ever rendered with
+`textContent`, never `innerHTML`. The safer design is an `HttpOnly`, `SameSite`
+cookie, which needs CSRF protection in exchange.
+
+**"Why no React?"**
+One page, one list, two forms. A framework would add a build step, a
+`node_modules` folder and a second thing to deploy, for no behaviour this page
+needs. Plain DOM code also means I can point at every line, which is the point of
+the project.
+
+**"How does the page know the token expired?"**
+Every request goes through one `api()` function. On a 401 it clears the token,
+shows the login form and prints one message. On page load it calls `GET /auth/me`
+for the same reason, so a stale token from yesterday lands on the login form
+instead of an empty list.
 
 **"What is in the token?"**
 `sub` (the user id) and `exp` (expiry), signed with HS256 and my secret. It is
@@ -574,7 +667,7 @@ next to each row in the list", that is where I would have to eager-load with
 **"How do you run the tests?"**
 `pytest -q`. Each test gets its own in-memory database, the real database session
 is swapped out through a dependency override, and the client calls the app over
-HTTP. Roughly 15 seconds for 30 tests.
+HTTP. About 20 seconds for 32 tests.
 
 **"How would you add pagination?"**
 Add `limit` and `offset` query parameters with defaults and a maximum, apply them
@@ -608,22 +701,26 @@ is set twice.
 
 ---
 
-## 10. Five-minute demo, if you are asked to show it live
+## 11. Five-minute demo, if you are asked to show it live
 
-1. Open the live URL. Say what it is in one sentence.
-2. Open `/docs`. Sign up, log in, copy the token, click Authorize.
-3. Create two applications. List them, filter by status.
-4. Move one to `interview`. Open its history. Point out the two rows.
+1. Open the live URL. Say what it is in one sentence. Sign up, then add two
+   applications in the form.
+2. Move one to `interview` with the button. Open its history and point at the two
+   rows.
+3. Say the token line before he asks: "the token is in localStorage, so an XSS
+   bug would leak it; the fix is an HttpOnly cookie plus CSRF protection."
+4. Open `/docs` and show that the same API is there, with the bearer token.
 5. Say the ownership line: "create a second account and try to read the first
    account's application: it is a 404, and there is a test for it."
 6. Show `pytest -q` output in the repo.
 7. Stop there. Do not tour every file unless asked.
 
-## 11. Things deliberately not built
+## 12. Things deliberately not built
 
 Each of these has a one-line answer ready:
 
-- **A frontend** - the point was the server side; `/docs` is the client.
+- **A separate frontend build** - no framework, no bundler, no `node_modules`.
+  The three static files are served exactly as they are.
 - **Refresh tokens** - would be the next thing, and I know how I would do it.
 - **Migrations** - `create_all` is enough for a project with no live users.
 - **Roles and admin** - every account is equal, so there is nothing to model.
