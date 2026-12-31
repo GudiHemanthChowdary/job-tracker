@@ -1,6 +1,7 @@
 fastapi==0.162.5
 uvicorn[standard]==0.54.0
 SQLAlchemy==2.0.59
+psycopg2-binary==2.9.13
 pydantic[email]==2.14.4
 PyJWT==2.3.0
 bcrypt==5.1.0
