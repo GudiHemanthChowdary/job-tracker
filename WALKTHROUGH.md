@@ -1,0 +1,632 @@
+# Walkthrough
+
+This is the file to read before an interview. It explains what every file does,
+why the design is the way it is, and the questions that come up about it.
+
+Read it once top to bottom. Then open `app/routers/applications.py` and follow
+one request through, because that is the part you will be asked about.
+
+---
+
+## 1. What the project is, in plain words
+
+A job application tracker. A person signs up, logs in, and records every job
+they apply to: company, role, where they found it, the date, a deadline, notes.
+Each application has a status, and every status change is stored, so you can see
+that Zoho went applied to screening to interview over three weeks.
+
+It is a backend only: a JSON API. The UI is FastAPI's built-in `/docs` page. That
+was deliberate. The point of the project is the server side: a database, login,
+tokens, access control and tests.
+
+Three rules the code follows everywhere:
+
+1. **Nothing is trusted from the client.** The client never sends a user id. The
+   server decides who you are from your token.
+2. **Every query is scoped.** Every read or write of an application is filtered
+   by the logged-in user's id.
+3. **Small files, boring design.** No clever abstractions, because I have to be
+   able to explain every line.
+
+---
+
+## 2. The map
+
+A request travels through the files in this order:
+
+```
+HTTP request
+  -> app/main.py            which router handles this path
+  -> app/routers/*.py       the endpoint function
+  -> app/deps.py            who is making the request (token -> user)
+  -> app/schemas.py         is the request body valid
+  -> app/models.py          the database rows
+  -> app/database.py        the session, commit, rollback
+  -> app/schemas.py         shape the response
+HTTP response
+```
+
+`app/config.py` and `app/security.py` are used from several of those places.
+
+---
+
+## 3. File by file
+
+### `requirements.txt`
+
+Six runtime packages and two test packages, pinned to exact versions so that a
+build next month installs what I tested today.
+
+- `fastapi` - the web framework: routing, validation, automatic docs
+- `uvicorn` - the actual server that listens on a port and speaks HTTP
+- `SQLAlchemy` - talks to the database in Python instead of raw SQL strings
+- `pydantic[email]` - validation (comes with FastAPI, plus email checking)
+- `PyJWT` - creates and verifies the tokens
+- `bcrypt` - hashes passwords
+- `pytest`, `httpx` - tests, and the test client that calls the app without a network
+
+If asked why not Flask: FastAPI gives me validation and `/docs` for free, and it
+is what most Python backend job ads list now.
+
+### `app/config.py` (13 lines)
+
+Three settings, all read from environment variables with a development default:
+the database URL, the JWT signing secret, and how long a token lasts.
+
+The point: the same code runs on my laptop and on a server, and no secret is
+ever committed to git. The default secret is deliberately an obvious placeholder
+(`dev-only-secret-change-me`) so that a deployment that forgot to set it is
+wrong in an obvious way rather than silently insecure. In a real product I would
+refuse to start if `SECRET_KEY` is the default while `DATABASE_URL` is not
+SQLite.
+
+### `app/database.py` (32 lines)
+
+- `create_engine(...)` opens the connection pool. For SQLite it passes
+  `check_same_thread=False`, because FastAPI may handle a request on a different
+  thread than the one that opened the connection. Postgres does not need that.
+- `pool_pre_ping=True` tests a pooled connection before using it, so a connection
+  that the database closed while idle does not turn into a random 500 error.
+- The `postgres://` to `postgresql://` line exists because hosts like Render hand
+  out URLs with the old prefix and SQLAlchemy rejects it. It is a real bug I hit
+  and fixed.
+- `Base` is the class every table inherits from; SQLAlchemy collects the table
+  definitions from it.
+- `get_db()` is a generator dependency: FastAPI runs it before the endpoint and
+  the code after `yield` when the request finishes, so every request gets a
+  session and every session is closed even if the endpoint raises. That is the
+  whole reason it is written as `try/finally`.
+
+### `app/models.py` (71 lines)
+
+Three tables, described as Python classes.
+
+**`users`** - `id`, `email` (unique, indexed), `password_hash`, `created_at`.
+There is no `password` column anywhere, on purpose.
+
+**`applications`** - `id`, `user_id` (foreign key to users, indexed), `company`,
+`role`, `source`, `date_applied`, `status`, `deadline`, `notes`, `created_at`,
+`updated_at`.
+
+- `user_id` is the column the whole ownership rule rests on.
+- It is indexed because every list query filters on it.
+- `date_applied` is a `Date` and not a `DateTime` because "the day I applied" has
+  no time of day. `created_at` is a `DateTime` because it does.
+- `status` is stored as a short string, validated against a fixed set in
+  `schemas.py`. I chose a string over a database `ENUM` because adding a new
+  status later is a one-line change in Python instead of a migration.
+- `updated_at` uses `onupdate=func.now()` so the database stamps it on every
+  update without the endpoint code remembering to.
+- `cascade="all, delete-orphan"` on the relationships means deleting an
+  application also deletes its history rows, and no orphan rows are left behind.
+
+**`status_events`** - `id`, `application_id`, `from_status`, `to_status`,
+`changed_at`. One row per status change. The first row has `from_status = NULL`,
+meaning "created with this status".
+
+Why a separate table instead of just a `status` column: the column tells you
+where an application is now, the table tells you how it got there. "Applied on
+the 3rd, screening on the 9th, interview on the 15th" is exactly what you want to
+see when a company goes quiet, and it is the part that shows I understand that
+data has history.
+
+### `app/schemas.py` (87 lines)
+
+Pydantic models: the contract with the outside world. They are separate from
+`models.py` on purpose.
+
+- `UserCreate` - email must be a valid email, password 8 to 72 characters. The
+  72 is bcrypt's input limit: longer passwords are silently truncated, so I
+  reject them instead of quietly cutting them.
+- `UserOut` - `id`, `email`, `created_at`. Note what is missing: the hash. The
+  response model is what stops a hash from ever leaking, even if a future
+  endpoint returns the whole user object by mistake.
+- `Token` - `access_token` and `token_type`.
+- `ApplicationCreate` / `ApplicationUpdate` - the writable fields. Neither has
+  `user_id` or `status`-by-owner, so a client cannot create a record for someone
+  else or move it to another account. `ApplicationUpdate` has every field
+  optional, which is what makes `PATCH` work: send only what changed.
+- `StatusUpdate` - just a status, validated against the `Status` enum.
+- `ApplicationOut` - what a client sees. No `user_id` in it either: the client
+  already knows who it is, and exposing ids invites clients to start depending on
+  them.
+
+The `Status` enum is the single source of truth for valid statuses. Anything else
+is rejected with a 422 before it reaches my code.
+
+### `app/security.py` (40 lines)
+
+Two jobs.
+
+**Passwords.** `hash_password` runs bcrypt with a random salt; `verify_password`
+checks a password against the stored hash. bcrypt is deliberately slow, so if the
+database leaks, guessing passwords is expensive. This is why the login endpoint
+never compares plain strings.
+
+**Tokens.** `create_access_token(user_id)` builds `{"sub": "7", "exp": <time>}`
+and signs it with `SECRET_KEY`. `decode_access_token` verifies the signature and
+the expiry, and raises if either is wrong.
+
+What the signature buys: the server can trust the payload without storing
+sessions anywhere. What it does not do: hide anything. Anyone can base64-decode
+a JWT and read `sub` and `exp`. So no secrets go in a token - only an id and an
+expiry.
+
+### `app/deps.py` (45 lines)
+
+`get_current_user` is the one function that answers "who is this?". Every
+protected endpoint depends on it.
+
+Step by step:
+
+1. `HTTPBearer(auto_error=False)` pulls the token out of
+   `Authorization: Bearer <token>`. `auto_error=False` lets me return my own
+   clean 401 instead of FastAPI's default.
+2. No token at all -> 401.
+3. Decode it. Any `jwt.PyJWTError` (bad signature, expired, malformed), a missing
+   `sub`, or a `sub` that is not a number -> 401. All one message, because a
+   stranger does not need to know which part was wrong.
+4. Look the user up. Token valid but the account is gone -> 401.
+5. Return the `User` row, and the endpoint carries on.
+
+Endpoints depend on this, so an unauthenticated request never reaches endpoint
+code at all. That is FastAPI's dependency injection doing the work: the endpoint
+signature declares what it needs and the framework resolves it before calling.
+
+### `app/routers/auth.py` (45 lines)
+
+Three endpoints.
+
+- `POST /auth/signup` - lowercases the email, rejects a duplicate with 400,
+  hashes the password, saves the user, returns it without the hash. Two people
+  cannot register the same email because the column is unique and I check first;
+  the unique constraint is the real guarantee if two requests race.
+- `POST /auth/login` - finds the user, verifies the password, returns a token.
+  Wrong password and unknown email give the **same** 401 message, because
+  "no such email" would let someone enumerate which emails have accounts.
+  This endpoint is also the place where the password check cost is constant:
+  a missing user skips bcrypt, which leaks a little timing information. A
+  production system would verify against a dummy hash to equalise it.
+- `GET /auth/me` - returns the current user. Small, but it is how a client checks
+  "is my token still good?" on page load, and it is the easiest endpoint to test
+  the token logic with.
+
+### `app/routers/applications.py` (139 lines)
+
+The heart of the project. Seven endpoints, all protected.
+
+The key piece is this helper:
+
+```python
+def get_own_application(application_id, user, db):
+    application = db.get(models.Application, application_id)
+    if application is None or application.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Application not found")
+    return application
+```
+
+Every single-record endpoint (get, patch, status, history, delete) calls it
+first. That is the ownership rule in one place instead of five. The comparison is
+`application.user_id != user.id` and not `!= user_id_from_the_url`, because the
+user id comes from the token, which the client cannot forge.
+
+**404, not 403.** 403 would say "this exists but is not yours", which confirms
+that a record with that id exists and tells a stranger something about my data.
+404 says "not found", which is true from their side.
+
+The endpoints:
+
+- `POST /applications` - builds the row with `user_id=user.id` from the token.
+  `db.flush()` gets the new id without committing, so the first `StatusEvent` can
+  point at it, then one `commit()` saves both. Either both rows exist or neither
+  does.
+- `GET /applications` - starts from `filter(user_id == user.id)` and adds the
+  optional status and company filters. Always scoped first, filtered second.
+  Ordered by `date_applied` descending, then id, so the newest is on top and the
+  order is stable.
+- `GET /applications/{id}` - the helper, nothing else.
+- `PATCH /applications/{id}` - `model_dump(exclude_unset=True)` means only fields
+  the client actually sent are changed, so a request with just `notes` cannot
+  wipe the company name.
+- `PATCH /applications/{id}/status` - writes a `StatusEvent` and updates the
+  column. It skips the write when the status is unchanged, so history does not
+  fill with duplicates when someone clicks the same status twice.
+- `GET /applications/{id}/history` - returns the events, oldest first.
+- `DELETE /applications/{id}` - 204, and the cascade removes the history rows.
+
+Why the status change is its own endpoint rather than part of `PATCH`: moving an
+application along is the most common action in the app and it has a side effect
+(the history row). A separate endpoint makes that side effect obvious in the API
+and keeps `PATCH` a plain field edit.
+
+### `app/main.py` (47 lines)
+
+Creates the app, includes the two routers, serves the landing page, and defines
+`/health`.
+
+The `lifespan` function runs `Base.metadata.create_all(bind=engine)` on startup,
+which creates any missing tables. For a project this size that is fine. For a
+real product I would use Alembic migrations, because `create_all` only creates
+missing tables, it never alters an existing one, so a column change on a live
+database would be silently ignored.
+
+`/health` returns `{"status": "ok"}`. It exists because hosting platforms and
+uptime checkers need an endpoint that answers cheaply, and because it is the
+first thing I check when a deployment misbehaves.
+
+### `app/static/index.html`
+
+A small landing page, so the deployed URL shows something readable in a browser
+instead of raw JSON. No JavaScript, no build step.
+
+### `tests/conftest.py` (67 lines)
+
+Test setup, and it is worth understanding because it is the part that makes the
+tests trustworthy.
+
+- Each test gets a brand new in-memory SQLite database (`sqlite://` with no
+  file), so tests cannot see each other's data and the real `jobtracker.db` is
+  never touched.
+- `StaticPool` keeps every connection pointed at the same in-memory database.
+  Without it, each new connection would get its own empty database and the tables
+  would appear to vanish.
+- `app.dependency_overrides[get_db]` swaps the real session for the test session
+  for every request. This is FastAPI's dependency injection again: because the
+  database is injected rather than imported inside the endpoints, a test can
+  replace it without touching production code.
+- `TestClient(app)` is created without the `with` keyword on purpose, so the app's
+  startup (which would create the real database file) does not run.
+- `make_user` signs up and logs in a user and returns the auth header, which is
+  what almost every test needs first.
+
+### `tests/test_auth.py` (110 lines)
+
+What it proves:
+
+- sign-up returns the user and never the password or hash
+- the stored value is a bcrypt hash and it verifies (`test_password_is_hashed_not_stored_in_plain_text`)
+- duplicate email is 400, short password and bad email are 422, email is
+  case-insensitive
+- wrong password and unknown email are both 401 with the same message
+- `/auth/me` works with a token and is 401 without one
+- a garbage token, an expired token, and a token signed with a different secret
+  are all 401. The last one is the important one: it proves the signature is
+  actually checked and not just decoded.
+
+### `tests/test_applications.py` (162 lines)
+
+The CRUD tests are ordinary. The ownership tests are the ones to talk about:
+
+```python
+def test_other_user_cannot_update_my_application(client, auth, other_auth):
+    created = create(client, auth)
+    response = client.patch(f"/applications/{created['id']}", json={"company": "Hacked"}, headers=other_auth)
+    assert response.status_code == 404
+    # And my record really is unchanged.
+    assert client.get(f"/applications/{created['id']}", headers=auth).json()["company"] == "Zoho"
+```
+
+That second assertion matters. Checking the 404 alone would pass even if the
+update happened and then errored. Checking the record afterwards proves the write
+did not happen.
+
+There is a test for each verb: read, update, change status, read history, delete.
+Plus `test_list_only_returns_my_applications`, which proves the list is scoped and
+not just filtered in the client.
+
+---
+
+## 4. One request, traced end to end
+
+`curl -X POST /applications -H "Authorization: Bearer <token>" -d '{"company": "Zoho", ...}'`
+
+1. Uvicorn accepts the HTTP request and hands it to the FastAPI app.
+2. FastAPI matches `POST /applications` to `create_application` in
+   `routers/applications.py`.
+3. FastAPI sees the signature wants `user: User = Depends(get_current_user)` and
+   runs `deps.get_current_user` first: `HTTPBearer` extracts the token,
+   `security.decode_access_token` checks the signature and expiry, `db.get(User, id)`
+   loads the row. The endpoint does not run until this succeeds.
+4. FastAPI validates the body against `ApplicationCreate`. A missing company or a
+   bad date is a 422 here, before my code runs.
+5. The endpoint builds `Application(user_id=user.id, ...)`, adds the first
+   `StatusEvent`, commits, refreshes, returns the row.
+6. FastAPI serialises it through `ApplicationOut`, which is why `user_id` and the
+   timestamps I did not list never appear, and why the response is a 201 with the
+   created object.
+
+---
+
+## 5. Why JWT and not sessions
+
+A session stores the login on the server: the browser gets a cookie with a random
+id, and the server keeps a table or cache of "id 8f3a... = user 7".
+
+A JWT is self-contained: the server signs `{user id, expiry}` and can verify it
+later without storing anything.
+
+Why I chose JWT here:
+
+- **The client is not a browser in the usual case.** This is a JSON API that a
+  mobile app, a script, or a separate frontend would call. `Authorization: Bearer`
+  works the same everywhere; cookies need browser plumbing and CORS rules.
+- **No shared session store.** One process, no Redis, nothing to keep in sync. If
+  I ran three copies of the app behind a load balancer, any of them could verify
+  the token without talking to the others.
+- **It is stateless and easy to reason about.** The token says who you are and
+  until when. That is the whole mechanism.
+
+What I give up, and I should say this out loud because it is the standard
+follow-up:
+
+- **You cannot log someone out on the server.** The token stays valid until it
+  expires. That is why the expiry is 12 hours and not 30 days. Fixing it properly
+  means a token denylist or short-lived access tokens plus refresh tokens.
+- **A token cannot be revoked or narrowed** without the same work. Changing a
+  password does not invalidate existing tokens.
+- **Bigger payload on every request** than a cookie id.
+
+For a browser-only app on one domain with server-rendered pages, sessions in
+cookies with `HttpOnly` and `SameSite` are the safer default, and I would say so
+in an interview rather than pretend JWT is always better.
+
+---
+
+## 6. Why the ownership check matters
+
+This bug has a name: **IDOR**, insecure direct object reference. The endpoint
+takes an id from the URL and returns whatever has that id. If the query is
+`db.get(Application, id)` with no user condition, then changing the number in the
+URL shows you someone else's data.
+
+Concretely, without the check:
+
+```
+GET /applications/41  (mine)      -> 200, my Zoho application
+GET /applications/42  (someone)   -> 200, their application, notes included
+```
+
+Ids are sequential, so this is not a clever attack. Changing one digit is the
+whole exploit. Authentication alone does not prevent it: the attacker is logged
+in, just as themselves. That is why "logged in" and "allowed to see this row" are
+two separate checks, and why every single-record endpoint goes through
+`get_own_application` instead of trusting the id in the path.
+
+Two details that show it was thought about rather than copied:
+
+- The comparison uses the user from the token, never a user id from the request.
+- The response is 404, so the endpoint does not confirm that the row exists.
+
+The tests prove it from the outside: a second account is created, and every verb
+against the first account's application returns 404 while the record is verified
+unchanged afterwards.
+
+---
+
+## 7. What the tests prove, and what they do not
+
+They prove the auth flow, the token checks, the CRUD behaviour, and the ownership
+rule, all through the real HTTP layer with a real (in-memory) database. That is
+the layer where the security bugs live, which is why the tests go through the API
+instead of calling functions directly.
+
+They do not prove: performance under load, concurrent writes, anything about the
+deployed environment, or the SQLite-to-Postgres difference. I would say that
+plainly rather than claim full coverage. There is no coverage number here on
+purpose, because "90% coverage" is not the same as "the security rule is tested".
+
+---
+
+## 8. Deployment: what changes on a server
+
+Nothing in the code changes. Three things differ:
+
+1. `SECRET_KEY` is a real long random value, set in the host's dashboard, not the
+   default from `config.py`. If it leaked, anyone could sign a token for any user
+   id, so it is the single most sensitive value in the project.
+2. `DATABASE_URL` points at the real database. The `postgres://` fix in
+   `database.py` exists because of this step.
+3. The start command binds `0.0.0.0` and the host's `$PORT`, not `127.0.0.1:8000`.
+   `127.0.0.1` is only reachable from inside the machine, so a server bound to it
+   looks like it started fine and is unreachable from outside.
+
+On Render's free tier the disk is not persistent, so the SQLite file is lost on
+every redeploy, restart or spin-down (Render's docs say a free service spins down
+after 15 minutes idle). For a demo that is acceptable, and I say so in the README
+rather than pretending it is production-grade. For real use I would set
+`DATABASE_URL` to a Postgres database: one environment variable, no code change,
+because nothing in the code is SQLite-specific. That is the honest answer to
+"would you use SQLite in production", and it is better than claiming the free
+deployment keeps data.
+
+---
+
+## 9. Interview questions, with answers
+
+The questions this project invites, in the order they usually arrive. Answers are
+written the way I would say them out loud.
+
+**"Walk me through the project."**
+It is a FastAPI backend for tracking job applications. Postgres-ready SQLAlchemy
+models for users, applications and status history, JWT login, and every endpoint
+scoped to the logged-in user. It has 30 pytest tests, including one per verb
+proving a second user cannot touch the first user's records, and it is deployed
+on Render.
+
+**"Why FastAPI?"**
+It validates request bodies from type hints, generates the OpenAPI docs
+automatically, and it is async-first, which suits I/O-bound work like database
+calls. Flask would need extensions for the same validation and docs. Django would
+give me an admin panel and an ORM but is heavier than this needs.
+
+**"Why SQLAlchemy instead of writing SQL?"**
+Parameterised queries by default, so SQL injection is not something I can
+accidentally write, and the same code runs on SQLite and Postgres. The trade-off
+is that you have to know what SQL it generates, which is why I can tell you the
+list endpoint is one query with a `WHERE user_id = ?` and an `ORDER BY`.
+
+**"How do you stop SQL injection?"**
+Two layers: SQLAlchemy builds parameterised statements, and Pydantic validates and
+types the input before it reaches a query. I never build SQL with string
+concatenation.
+
+**"Where are passwords stored?"**
+Nowhere. I store a bcrypt hash with a per-password salt, in `users.password_hash`.
+The hash is one-way and deliberately slow, so a dumped database cannot be turned
+back into passwords cheaply. The response model `UserOut` has no hash field, so it
+cannot leak by accident either.
+
+**"Why bcrypt and not SHA-256?"**
+SHA-256 is designed to be fast, which is exactly wrong for passwords: a GPU can
+try billions a second. bcrypt has a work factor that makes each guess expensive
+and includes a salt, so the same password hashes differently for two users.
+
+**"Why JWT and not sessions?"**
+Covered above in section 5: the client is an API client rather than a browser
+page, no server-side session store, any instance can verify a token. The cost is
+that logout and revocation are hard, and I would use cookies plus sessions for a
+server-rendered app.
+
+**"What is in the token?"**
+`sub` (the user id) and `exp` (expiry), signed with HS256 and my secret. It is
+signed, not encrypted, so it hides nothing: anyone can read it. Nothing sensitive
+goes in it.
+
+**"How does the server know who I am?"**
+`get_current_user` in `deps.py`. It pulls the bearer token, verifies the
+signature and expiry, loads the user, and returns it. Every protected endpoint
+declares that dependency, so an unauthenticated request never reaches endpoint
+code.
+
+**"What happens if I edit the user id inside the token?"**
+The signature stops verifying, because I cannot recompute it without
+`SECRET_KEY`, so it is a 401. There is a test for exactly that
+(`test_token_signed_with_another_secret_is_401`).
+
+**"What if I just call the API with someone else's application id?"**
+`get_own_application` fetches the row and compares `user_id` against the user from
+the token, and returns 404 if they differ. There are five tests for it, one per
+verb.
+
+**"Why 404 and not 403?"**
+403 confirms the record exists. 404 says nothing. For someone else's data, the
+safer answer is the one that reveals the least.
+
+**"What is the most serious bug this project could have?"**
+A missing ownership filter, because it is invisible in normal use and only shows
+up when someone pokes at ids. That is why the check lives in one helper and why
+every verb has its own test.
+
+**"Why a separate status history table?"**
+The `status` column answers "where is it now", the table answers "how did it get
+here", which is the question that matters when a company goes quiet. A single
+`status` column would lose that the moment it changed.
+
+**"Why three tables and not one?"**
+Users are their own thing with their own credentials; applications belong to a
+user; history belongs to an application. Each row has one owner, and the foreign
+keys plus cascades keep it that way. Putting notes and history in one wide table
+would duplicate the user's data on every row.
+
+**"Why is `date_applied` a date and not a timestamp?"**
+The fact being stored is a calendar day. Storing a time invites timezone
+conversions for information nobody has.
+
+**"How do you handle validation?"**
+Pydantic schemas. Status is an enum, so an unknown status is a 422 before any
+code runs. Emails are checked. Password length is bounded at 8 to 72, the upper
+bound because bcrypt truncates beyond 72 bytes.
+
+**"What is a FastAPI dependency, in your words?"**
+A function that FastAPI runs before the endpoint, whose return value is passed in
+as an argument. `get_db` gives each request a session and closes it afterwards;
+`get_current_user` turns a token into a user. Because they are injected rather
+than imported, tests can swap them, which is how the test suite gets a fresh
+database per test.
+
+**"What is N+1 and does this app have it?"**
+It is when you fetch a list and then run one query per row for related data. My
+list endpoint returns applications only, no relationships loaded, so it is one
+query. `GET /applications/{id}/history` does load the history relationship for a
+single row, which is two queries and fine. If I added "show the last status change
+next to each row in the list", that is where I would have to eager-load with
+`joinedload` to avoid N+1.
+
+**"How do you run the tests?"**
+`pytest -q`. Each test gets its own in-memory database, the real database session
+is swapped out through a dependency override, and the client calls the app over
+HTTP. Roughly 15 seconds for 30 tests.
+
+**"How would you add pagination?"**
+Add `limit` and `offset` query parameters with defaults and a maximum, apply them
+after the filter and before `.all()`, and return a small envelope with a total
+count. With more traffic, cursor pagination on `(date_applied, id)` beats offset,
+because offset gets slower and can skip rows when data changes underneath.
+
+**"How would you add a proper logout?"**
+Two options. Short-lived access tokens (15 minutes) plus a refresh token stored
+server-side that can be deleted, or a denylist of token ids (`jti`) checked in
+`get_current_user`. The first is the normal answer.
+
+**"What would you change for production?"**
+Alembic migrations instead of `create_all`; Postgres instead of SQLite; refresh
+tokens and a shorter access-token lifetime; rate limiting on login; logging and
+error tracking; a `SECRET_KEY` that is refused at startup if it is the default;
+HTTPS-only with CORS restricted to the real frontend; and a CI job that runs the
+tests on every push.
+
+**"What is the weakest part of this project?"**
+It has no frontend beyond the docs page, no pagination, and the free-tier
+deployment loses its database on redeploy. I would rather say that than claim it
+is finished.
+
+**"Did you write this yourself?"**
+I used an AI assistant for the first draft and then went through it file by file
+until I could explain every part, which is what this document is. I can also tell
+you the things I had to fix: the `postgres://` prefix, the SQLite thread flag, the
+404-instead-of-403 choice, and the status-history duplicates when the same status
+is set twice.
+
+---
+
+## 10. Five-minute demo, if you are asked to show it live
+
+1. Open the live URL. Say what it is in one sentence.
+2. Open `/docs`. Sign up, log in, copy the token, click Authorize.
+3. Create two applications. List them, filter by status.
+4. Move one to `interview`. Open its history. Point out the two rows.
+5. Say the ownership line: "create a second account and try to read the first
+   account's application: it is a 404, and there is a test for it."
+6. Show `pytest -q` output in the repo.
+7. Stop there. Do not tour every file unless asked.
+
+## 11. Things deliberately not built
+
+Each of these has a one-line answer ready:
+
+- **A frontend** - the point was the server side; `/docs` is the client.
+- **Refresh tokens** - would be the next thing, and I know how I would do it.
+- **Migrations** - `create_all` is enough for a project with no live users.
+- **Roles and admin** - every account is equal, so there is nothing to model.
+- **File uploads for resumes** - adds storage and file-type validation, and no
+  endpoint needs it yet.

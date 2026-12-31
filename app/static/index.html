@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Job Application Tracker API</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 42rem; margin: 3rem auto; padding: 0 1rem; line-height: 1.6; color: #1a1a1a; }
+      code { background: #f2f2f2; padding: 0.1rem 0.3rem; border-radius: 3px; }
+      h1 { font-size: 1.6rem; margin-bottom: 0.2rem; }
+      p.sub { color: #555; margin-top: 0; }
+      li { margin: 0.25rem 0; }
+    </style>
+  </head>
+  <body>
+    <h1>Job Application Tracker API</h1>
+    <p class="sub">A small FastAPI + SQLite backend with JWT login. Every account only ever sees its own applications.</p>
+
+    <p>Start here: <a href="/docs">/docs</a> (interactive API documentation) and <a href="/health">/health</a>.</p>
+
+    <h2>Endpoints</h2>
+    <ul>
+      <li><code>POST /auth/signup</code> - create an account</li>
+      <li><code>POST /auth/login</code> - get a JWT access token</li>
+      <li><code>GET /auth/me</code> - the logged-in user</li>
+      <li><code>POST /applications</code> - add an application</li>
+      <li><code>GET /applications?status=interview</code> - list mine, filter by status</li>
+      <li><code>GET /applications/{id}</code> - one of mine</li>
+      <li><code>PATCH /applications/{id}</code> - edit fields</li>
+      <li><code>PATCH /applications/{id}/status</code> - move it along, keeps history</li>
+      <li><code>GET /applications/{id}/history</code> - the status history</li>
+      <li><code>DELETE /applications/{id}</code> - remove it</li>
+    </ul>
+  </body>
+</html>
