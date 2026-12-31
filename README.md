@@ -8,7 +8,7 @@ authentication, so each account only ever sees its own applications.
 I built this because I was tracking fifteen applications in a notes app and
 losing track of which ones had gone quiet.
 
-**Live demo:** _pending deployment_ (see [Deployment](#deployment))
+**Live demo:** <https://job-tracker-wm4i.onrender.com> - the interactive API docs are at <https://job-tracker-wm4i.onrender.com/docs> (see [Deployment](#deployment) for what the free tier does and does not keep)
 
 ## What it does
 
