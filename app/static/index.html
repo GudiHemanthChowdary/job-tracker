@@ -3,33 +3,107 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Job Application Tracker API</title>
-    <style>
-      body { font-family: system-ui, sans-serif; max-width: 42rem; margin: 3rem auto; padding: 0 1rem; line-height: 1.6; color: #1a1a1a; }
-      code { background: #f2f2f2; padding: 0.1rem 0.3rem; border-radius: 3px; }
-      h1 { font-size: 1.6rem; margin-bottom: 0.2rem; }
-      p.sub { color: #555; margin-top: 0; }
-      li { margin: 0.25rem 0; }
-    </style>
+    <title>Job Application Tracker</title>
+    <link rel="stylesheet" href="/static/style.css" />
   </head>
   <body>
-    <h1>Job Application Tracker API</h1>
-    <p class="sub">A small FastAPI + SQLite backend with JWT login. Every account only ever sees its own applications.</p>
+    <header class="topbar">
+      <h1>Job Application Tracker</h1>
+      <div id="who" class="who" hidden>
+        <span id="who-email"></span>
+        <button id="logout" class="link" type="button">Log out</button>
+      </div>
+    </header>
 
-    <p>Start here: <a href="/docs">/docs</a> (interactive API documentation) and <a href="/health">/health</a>.</p>
+    <main>
+      <p id="banner" class="banner" role="alert" hidden></p>
 
-    <h2>Endpoints</h2>
-    <ul>
-      <li><code>POST /auth/signup</code> - create an account</li>
-      <li><code>POST /auth/login</code> - get a JWT access token</li>
-      <li><code>GET /auth/me</code> - the logged-in user</li>
-      <li><code>POST /applications</code> - add an application</li>
-      <li><code>GET /applications?status=interview</code> - list mine, filter by status</li>
-      <li><code>GET /applications/{id}</code> - one of mine</li>
-      <li><code>PATCH /applications/{id}</code> - edit fields</li>
-      <li><code>PATCH /applications/{id}/status</code> - move it along, keeps history</li>
-      <li><code>GET /applications/{id}/history</code> - the status history</li>
-      <li><code>DELETE /applications/{id}</code> - remove it</li>
-    </ul>
+      <!-- Shown when nobody is logged in. -->
+      <section id="auth-view" hidden>
+        <div class="tabs">
+          <button id="tab-login" class="tab is-active" type="button">Log in</button>
+          <button id="tab-signup" class="tab" type="button">Sign up</button>
+        </div>
+
+        <form id="auth-form" class="card">
+          <label>
+            Email
+            <input id="auth-email" type="email" autocomplete="username" required />
+          </label>
+          <label>
+            Password
+            <input
+              id="auth-password"
+              type="password"
+              autocomplete="current-password"
+              minlength="8"
+              maxlength="72"
+              required
+            />
+          </label>
+          <p class="hint">8 to 72 characters.</p>
+          <button id="auth-submit" class="primary" type="submit">Log in</button>
+        </form>
+      </section>
+
+      <!-- Shown once logged in. -->
+      <section id="app-view" hidden>
+        <form id="add-form" class="card">
+          <h2>Add an application</h2>
+          <div class="grid">
+            <label>
+              Company
+              <input id="f-company" maxlength="120" required />
+            </label>
+            <label>
+              Role
+              <input id="f-role" maxlength="120" required />
+            </label>
+            <label>
+              Where you found it
+              <input id="f-source" maxlength="60" placeholder="LinkedIn" />
+            </label>
+            <label>
+              Date applied
+              <input id="f-date" type="date" required />
+            </label>
+            <label>
+              Deadline
+              <input id="f-deadline" type="date" />
+            </label>
+          </div>
+          <label>
+            Notes
+            <textarea id="f-notes" rows="2" placeholder="Referral, recruiter name, anything worth remembering"></textarea>
+          </label>
+          <button id="add-submit" class="primary" type="submit">Add application</button>
+        </form>
+
+        <div class="list-head">
+          <h2 id="list-title">Your applications</h2>
+          <label class="filter">
+            Status
+            <select id="filter">
+              <option value="">All</option>
+              <option value="applied">applied</option>
+              <option value="screening">screening</option>
+              <option value="interview">interview</option>
+              <option value="offer">offer</option>
+              <option value="rejected">rejected</option>
+              <option value="withdrawn">withdrawn</option>
+            </select>
+          </label>
+        </div>
+
+        <p id="empty" class="empty" hidden></p>
+        <ul id="list" class="list"></ul>
+      </section>
+    </main>
+
+    <footer>
+      <a href="/docs">API docs</a> · <a href="/health">health</a>
+    </footer>
+
+    <script src="/static/app.js"></script>
   </body>
 </html>
