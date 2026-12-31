@@ -450,16 +450,15 @@ Nothing in the code changes. Three things differ:
    `127.0.0.1` is only reachable from inside the machine, so a server bound to it
    looks like it started fine and is unreachable from outside.
 
-On Render's free tier the disk is not persistent, so the SQLite file is lost on
-every redeploy, restart or spin-down (Render's docs say a free service spins down
-after 15 minutes idle). For a demo that is acceptable, and I say so in the README
-rather than pretending it is production-grade. For real use I would set
-`DATABASE_URL` to a Postgres database: one environment variable, no code change,
-because nothing in the code is SQLite-specific. That is the honest answer to
-"would you use SQLite in production", and it is better than claiming the free
-deployment keeps data.
-
----
+On Render's free tier the disk is not persistent: local files are lost on every
+redeploy, restart or spin-down, and a free service spins down after 15 minutes
+idle. That is the reason the deployed app does not keep its data in a file. It
+points `DATABASE_URL` at a Neon Postgres database instead, and I checked the
+thing that actually matters: I created a record, redeployed the service, and the
+record was still there afterwards. SQLite stays the local development default
+because it needs no server, and the code is identical for both - the connection
+string is the only difference. That is also my honest answer to "would you use
+SQLite in production".
 
 ## 9. Interview questions, with answers
 
