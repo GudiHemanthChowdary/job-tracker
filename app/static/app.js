@@ -26,6 +26,11 @@ const state = {
   email: "",
   applications: [],
   filter: "",
+  q: "", // what is in the search box, once the typing has settled
+  sort: "date_applied:desc", // "<column>:<asc|desc>", the two halves of the API's sort
+  offset: 0, // how many rows to skip: page 1 is offset 0
+  limit: 20, // rows per page, matching PAGE_SIZE_DEFAULT on the server
+  total: 0, // how many rows match the filter and the search, in total
   history: new Map(), // application id -> array of status events, once opened
 };
 
@@ -71,6 +76,14 @@ function clearBanner() {
   banner.textContent = "";
 }
 
+// A fresh value for one add-form submission. If the same submission is sent
+// twice, the server sees the same key and returns the row it already made
+// instead of creating a duplicate.
+function newKey() {
+  if (window.crypto && window.crypto.randomUUID) return window.crypto.randomUUID();
+  return String(Date.now()) + "-" + Math.random().toString(16).slice(2);
+}
+
 function todayISO() {
   const now = new Date();
   const pad = (n) => String(n).padStart(2, "0");
@@ -112,10 +125,12 @@ function formatDateTime(value) {
 // ---------- talking to the API ----------
 
 async function api(path, options = {}) {
-  const { method = "GET", body, auth = true } = options;
+  const { method = "GET", body, auth = true, headers: extra } = options;
   const headers = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (auth && state.token) headers.Authorization = "Bearer " + state.token;
+  // Callers can add their own headers; the add form sends Idempotency-Key here.
+  Object.assign(headers, extra || {});
 
   let response;
   try {
@@ -188,9 +203,15 @@ function signOut(message) {
   state.email = "";
   state.applications = [];
   state.filter = "";
+  state.q = "";
+  state.sort = "date_applied:desc";
+  state.offset = 0;
+  state.total = 0;
   state.history.clear();
   localStorage.removeItem(TOKEN_KEY);
   $("filter").value = "";
+  $("search").value = "";
+  $("sort").value = state.sort;
   showAuth();
   if (message) showError(message);
   else clearBanner();
@@ -198,14 +219,46 @@ function signOut(message) {
 
 // ---------- the list ----------
 
+// The query string for one page of the list: the filter, the search, the sort
+// and the window. Built in one place so the four cannot drift apart.
+function listQuery() {
+  const [sortBy, order] = state.sort.split(":");
+  const params = new URLSearchParams();
+  if (state.filter) params.set("status", state.filter);
+  if (state.q) params.set("q", state.q);
+  params.set("sort_by", sortBy);
+  params.set("order", order);
+  params.set("limit", String(state.limit));
+  params.set("offset", String(state.offset));
+  return params.toString();
+}
+
 async function loadApplications() {
-  const query = state.filter ? "?status=" + encodeURIComponent(state.filter) : "";
   try {
-    state.applications = await api("/applications" + query);
+    const page = await api("/applications?" + listQuery());
+    state.applications = page.items;
+    state.total = page.total;
+    // Deleting the last row on the last page leaves the offset past the end.
+    // Step back a page instead of showing an empty list with a full count.
+    if (page.items.length === 0 && state.offset > 0) {
+      state.offset = Math.max(0, state.offset - state.limit);
+      return loadApplications();
+    }
     renderList();
+    renderPager(page);
   } catch (error) {
     showError(error.message);
   }
+}
+
+function renderPager(page) {
+  const first = page.items.length === 0 ? 0 : page.offset + 1;
+  const last = page.offset + page.items.length;
+  $("range").textContent = "Showing " + first + "-" + last + " of " + page.total;
+  $("prev").disabled = page.offset === 0;
+  $("next").disabled = !page.has_more;
+  // One page or none: there is nothing to page through, so hide the controls.
+  $("pager").hidden = page.total <= page.limit;
 }
 
 function renderList() {
@@ -214,9 +267,14 @@ function renderList() {
   list.replaceChildren();
 
   if (state.applications.length === 0) {
-    empty.textContent = state.filter
-      ? "Nothing with status " + state.filter + " right now."
-      : "No applications yet. Add the first one above: company, role, the date you applied.";
+    if (state.q) {
+      empty.textContent = "Nothing matches " + state.q + ".";
+    } else if (state.filter) {
+      empty.textContent = "Nothing with status " + state.filter + " right now.";
+    } else {
+      empty.textContent =
+        "No applications yet. Add the first one above: company, role, the date you applied.";
+    }
     empty.hidden = false;
   } else {
     empty.hidden = true;
@@ -371,15 +429,26 @@ async function onAddSubmit(event) {
     notes: $("f-notes").value.trim() || null,
   };
   const submit = $("add-submit");
+  // One key per submission. Pressing the button twice, or a retry after a
+  // dropped connection, sends the same key, so the server answers with the row
+  // it already created instead of adding a duplicate.
+  const idempotencyKey = newKey();
 
   submit.disabled = true;
   clearBanner();
   try {
-    const created = await api("/applications", { method: "POST", body });
+    const created = await api("/applications", {
+      method: "POST",
+      body,
+      headers: { "Idempotency-Key": idempotencyKey },
+    });
     event.target.reset();
     $("f-date").value = todayISO();
     state.filter = "";
+    state.q = "";
+    state.offset = 0;
     $("filter").value = "";
+    $("search").value = "";
     await loadApplications();
     showNote("Added " + created.company + " - " + created.role + ".");
   } catch (error) {
@@ -401,6 +470,34 @@ async function start() {
   $("logout").addEventListener("click", () => signOut(null));
   $("filter").addEventListener("change", (event) => {
     state.filter = event.target.value;
+    state.offset = 0;
+    loadApplications();
+  });
+  $("sort").addEventListener("change", (event) => {
+    state.sort = event.target.value;
+    state.offset = 0;
+    loadApplications();
+  });
+
+  // Typing in the search box waits 250ms for a pause, so a six-letter company
+  // name is one request instead of six.
+  let searchTimer = null;
+  $("search").addEventListener("input", (event) => {
+    const value = event.target.value.trim();
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      state.q = value;
+      state.offset = 0;
+      loadApplications();
+    }, 250);
+  });
+
+  $("prev").addEventListener("click", () => {
+    state.offset = Math.max(0, state.offset - state.limit);
+    loadApplications();
+  });
+  $("next").addEventListener("click", () => {
+    state.offset += state.limit;
     loadApplications();
   });
 

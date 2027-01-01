@@ -23,3 +23,13 @@ def test_static_assets_are_served(client):
     stylesheet = client.get("/static/style.css")
     assert stylesheet.status_code == 200
     assert "--accent" in stylesheet.text
+
+
+def test_the_page_has_the_search_sort_and_paging_controls(client):
+    page = client.get("/").text
+    # The controls the list now needs: a search box, a sort choice, and the
+    # pager the JavaScript shows once there is more than one page.
+    assert 'id="search"' in page
+    assert 'id="sort"' in page
+    assert 'id="pager"' in page
+    assert 'id="next"' in page

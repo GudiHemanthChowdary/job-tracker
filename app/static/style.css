@@ -254,9 +254,37 @@ button:disabled {
   font-size: 0.85rem;
 }
 
-.filter select {
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  align-items: center;
+}
+
+.filter select,
+.filter input {
   width: auto;
   padding: 0.3rem 0.4rem;
+}
+
+.filter input {
+  width: 11rem;
+}
+
+/* The pager only appears when there is more than one page. */
+.pager {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+  justify-content: center;
+  margin: 1rem 0 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.pager button[disabled] {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .list {

@@ -26,8 +26,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Job Application Tracker",
-    version="0.1.0",
-    description="Track job applications: create, filter, update status, delete.",
+    version="0.2.0",
+    description="Track job applications: create, search, sort, page, update status, delete.",
     lifespan=lifespan,
 )
 

@@ -44,10 +44,10 @@ def test_list_only_returns_my_applications(client, auth, other_auth):
     create(client, auth, company="Freshworks")
     create(client, other_auth, company="Infosys")
 
-    mine = client.get("/applications", headers=auth).json()
+    mine = client.get("/applications", headers=auth).json()["items"]
     assert sorted(a["company"] for a in mine) == ["Freshworks", "Zoho"]
 
-    theirs = client.get("/applications", headers=other_auth).json()
+    theirs = client.get("/applications", headers=other_auth).json()["items"]
     assert [a["company"] for a in theirs] == ["Infosys"]
 
 
@@ -55,10 +55,10 @@ def test_filter_by_status(client, auth):
     create(client, auth, company="Zoho")
     create(client, auth, company="Freshworks", status="screening")
 
-    applied = client.get("/applications?status=applied", headers=auth).json()
+    applied = client.get("/applications?status=applied", headers=auth).json()["items"]
     assert [a["company"] for a in applied] == ["Zoho"]
 
-    screening = client.get("/applications?status=screening", headers=auth).json()
+    screening = client.get("/applications?status=screening", headers=auth).json()["items"]
     assert [a["company"] for a in screening] == ["Freshworks"]
 
 
@@ -67,7 +67,7 @@ def test_filter_by_company(client, auth):
     create(client, auth, company="Freshworks")
 
     response = client.get("/applications?company=fresh", headers=auth)
-    assert [a["company"] for a in response.json()] == ["Freshworks"]
+    assert [a["company"] for a in response.json()["items"]] == ["Freshworks"]
 
 
 def test_invalid_status_filter_is_rejected(client, auth):

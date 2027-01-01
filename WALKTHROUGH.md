@@ -15,6 +15,11 @@ they apply to: company, role, where they found it, the date, a deadline, notes.
 Each application has a status, and every status change is stored, so you can see
 that Zoho went applied to screening to interview over three weeks.
 
+On top of the plain CRUD it searches, sorts and pages its list, limits how fast one
+account can write, and treats a repeated create as the same create rather than a
+second one. Those four are the parts an interviewer actually asks about, so each
+has its own section here (9, 10 and 11).
+
 It is a backend and a small frontend. The backend is a JSON API: a database,
 login, tokens, access control and tests. The frontend is one page of plain HTML,
 CSS and JavaScript served by that same app, so a reviewer can sign up and click
@@ -50,7 +55,9 @@ HTTP request
 HTTP response
 ```
 
-`app/config.py` and `app/security.py` are used from several of those places.
+`app/config.py` and `app/security.py` are used from several of those places, and
+`app/ratelimit.py` is called by the four endpoints that change data, before they
+touch the database.
 
 The page itself is three static files in `app/static/`. `GET /` returns
 `index.html`; the browser then fetches `/static/style.css` and `/static/app.js`,
@@ -77,10 +84,11 @@ build next month installs what I tested today.
 If asked why not Flask: FastAPI gives me validation and `/docs` for free, and it
 is what most Python backend job ads list now.
 
-### `app/config.py` (13 lines)
+### `app/config.py` (24 lines)
 
-Three settings, all read from environment variables with a development default:
-the database URL, the JWT signing secret, and how long a token lasts.
+Settings, all read from environment variables with a development default: the
+database URL, the JWT signing secret, how long a token lasts, the write limit and
+its window, and the page size and its cap.
 
 The point: the same code runs on my laptop and on a server, and no secret is
 ever committed to git. The default secret is deliberately an obvious placeholder
@@ -106,9 +114,9 @@ SQLite.
   session and every session is closed even if the endpoint raises. That is the
   whole reason it is written as `try/finally`.
 
-### `app/models.py` (71 lines)
+### `app/models.py` (89 lines)
 
-Three tables, described as Python classes.
+Four tables, described as Python classes.
 
 **`users`** - `id`, `email` (unique, indexed), `password_hash`, `created_at`.
 There is no `password` column anywhere, on purpose.
@@ -129,6 +137,10 @@ There is no `password` column anywhere, on purpose.
 - `cascade="all, delete-orphan"` on the relationships means deleting an
   application also deletes its history rows, and no orphan rows are left behind.
 
+**`idempotency_keys`** - `id`, `user_id`, `key`, `application_id`, `created_at`,
+with a unique constraint on `(user_id, key)`. One row per create request we have
+already answered. Section 11 is why it exists and how the race is handled.
+
 **`status_events`** - `id`, `application_id`, `from_status`, `to_status`,
 `changed_at`. One row per status change. The first row has `from_status = NULL`,
 meaning "created with this status".
@@ -139,7 +151,7 @@ the 3rd, screening on the 9th, interview on the 15th" is exactly what you want t
 see when a company goes quiet, and it is the part that shows I understand that
 data has history.
 
-### `app/schemas.py` (87 lines)
+### `app/schemas.py` (114 lines)
 
 Pydantic models: the contract with the outside world. They are separate from
 `models.py` on purpose.
@@ -156,6 +168,11 @@ Pydantic models: the contract with the outside world. They are separate from
   else or move it to another account. `ApplicationUpdate` has every field
   optional, which is what makes `PATCH` work: send only what changed.
 - `StatusUpdate` - just a status, validated against the `Status` enum.
+- `SortField` and `SortOrder` - the two columns the list may be ordered by, and
+  `asc` or `desc`. They are enums, so `?sort_by=company` is a 422 instead of a
+  column name reaching the query builder.
+- `ApplicationPage` - the envelope the list returns: `items`, `total`, `limit`,
+  `offset`, `has_more`.
 - `ApplicationOut` - what a client sees. No `user_id` in it either: the client
   already knows who it is, and exposing ids invites clients to start depending on
   them.
@@ -220,7 +237,7 @@ Three endpoints.
   "is my token still good?" on page load, and it is the easiest endpoint to test
   the token logic with.
 
-### `app/routers/applications.py` (139 lines)
+### `app/routers/applications.py` (265 lines)
 
 The heart of the project. Seven endpoints, all protected.
 
@@ -245,14 +262,15 @@ that a record with that id exists and tells a stranger something about my data.
 
 The endpoints:
 
-- `POST /applications` - builds the row with `user_id=user.id` from the token.
-  `db.flush()` gets the new id without committing, so the first `StatusEvent` can
-  point at it, then one `commit()` saves both. Either both rows exist or neither
-  does.
-- `GET /applications` - starts from `filter(user_id == user.id)` and adds the
-  optional status and company filters. Always scoped first, filtered second.
-  Ordered by `date_applied` descending, then id, so the newest is on top and the
-  order is stable.
+- `POST /applications` - looks up its `Idempotency-Key` first (a replay returns
+  the row the first request made), then builds the row with `user_id=user.id`
+  from the token. `db.flush()` gets the new id without committing, so the first
+  `StatusEvent` and the idempotency row can point at it, then one `commit()`
+  saves all of them. Either all the rows exist or none does.
+- `GET /applications` - starts from `filter(user_id == user.id)`, adds the
+  optional status and company filters and the `q` search, counts what matches,
+  then sorts and takes one page. Always scoped first, filtered second, paged
+  last. Section 9 goes through the order of those steps.
 - `GET /applications/{id}` - the helper, nothing else.
 - `PATCH /applications/{id}` - `model_dump(exclude_unset=True)` means only fields
   the client actually sent are changed, so a request with just `notes` cannot
@@ -268,7 +286,25 @@ application along is the most common action in the app and it has a side effect
 (the history row). A separate endpoint makes that side effect obvious in the API
 and keeps `PATCH` a plain field edit.
 
-### `app/main.py` (52 lines)
+### `app/ratelimit.py` (78 lines)
+
+The write limit, and the only new file this round of work added to `app/`.
+
+- `_hits` is a dict from user id to the times of that user's recent writes. It is
+  module state, not a table: a rate limit is about the last sixty seconds, and
+  writing it to Postgres on every request would cost more than it saves.
+- `check_write(user)` drops the hits older than the window, raises a 429 with
+  `Retry-After` if the list is already full, and otherwise records one more hit.
+- `_now()` is a function so the tests can move the clock instead of sleeping for
+  a minute.
+- `reset()` empties the dict between tests.
+
+Why a plain function call and not a FastAPI dependency: `POST /applications` has
+to look up its idempotency key first, so that a replay costs nothing. A
+dependency would run before that lookup and a client retrying a lost response
+would get a 429 for a row that already exists. Section 10 is the longer version.
+
+### `app/main.py` (54 lines)
 
 Creates the app, includes the two routers, mounts the static folder, serves the
 page at `/`, and defines `/health`.
@@ -293,7 +329,7 @@ first thing I check when a deployment misbehaves.
 
 The frontend. Section 6 goes through it.
 
-### `tests/conftest.py` (67 lines)
+### `tests/conftest.py` (86 lines)
 
 Test setup, and it is worth understanding because it is the part that makes the
 tests trustworthy.
@@ -312,6 +348,11 @@ tests trustworthy.
   startup (which would create the real database file) does not run.
 - `make_user` signs up and logs in a user and returns the auth header, which is
   what almost every test needs first.
+- `write_budget` is an autouse fixture: it clears the rate limiter's memory and
+  raises the limit to a thousand for the duration of each test. Without it, a
+  test that creates thirty rows would trip the limit meant for a minute of
+  clicking, and the counts would leak into the next test. The rate-limit tests
+  set their own small limit on top, and move a fake clock.
 
 ### `tests/test_auth.py` (110 lines)
 
@@ -416,7 +457,7 @@ Three files in `app/static/`, served by the same FastAPI app, so the page and th
 API share an origin: no second deployment, no CORS headers, and
 `fetch("/applications")` simply works.
 
-### `index.html` (about 110 lines)
+### `index.html` (136 lines)
 
 Structure only: a header, an error banner, a login/signup section, and an app
 section with the add form and the list. Both sections start hidden with the
@@ -431,7 +472,7 @@ Two small decisions worth knowing:
   is convenience, not security: the server still validates, because anyone can
   delete an attribute in devtools.
 
-### `app.js` (about 400 lines)
+### `app.js` (516 lines)
 
 Read it in four parts:
 
@@ -447,17 +488,22 @@ Read it in four parts:
    `document.createElement` and `textContent`. There is no `innerHTML` anywhere,
    which is the frontend half of not being injectable. The status pill class comes
    from the six known statuses, never from free text.
-4. **The buttons** - `moveStatus()` sends `PATCH /applications/{id}/status` and
-   reloads the list, so the filter and the count stay correct. `toggleHistory()`
-   fetches `GET /applications/{id}/history` the first time it is opened and keeps
-   it in a `Map`, so closing and reopening does not hit the API again.
+4. **The buttons and the controls** - `moveStatus()` sends
+   `PATCH /applications/{id}/status` and reloads the current page, so the filter,
+   the sort and the count stay correct. `toggleHistory()` fetches
+   `GET /applications/{id}/history` the first time it is opened and keeps it in a
+   `Map`, so closing and reopening does not hit the API again. `listQuery()` is the
+   one place that builds the query string from `state`, and the search box waits
+   250ms after the last keystroke so typing "freshworks" is one request, not ten.
+   `renderPager()` writes "Showing 1-20 of 47" and disables Previous and Next at
+   the ends.
 
 `NEXT_STATUS = {applied: screening, screening: interview, interview: offer}` is
 the "move it along" rule. It is a deliberate copy of the statuses in `schemas.py`
 rather than something clever fetched from the server: two copies of six words are
 cheaper to read than an endpoint that returns them.
 
-### `style.css` (about 300 lines)
+### `style.css` (422 lines)
 
 Mobile first: the base layout is one column, and one
 `@media (min-width: 34rem)` turns the add form into two columns. System font
@@ -502,19 +548,199 @@ unchanged afterwards.
 
 ## 8. What the tests prove, and what they do not
 
-They prove the auth flow, the token checks, the CRUD behaviour, and the ownership
-rule, all through the real HTTP layer with a real (in-memory) database. That is
-the layer where the security bugs live, which is why the tests go through the API
-instead of calling functions directly.
+They prove the auth flow, the token checks, the CRUD behaviour, the ownership
+rule, and the three things added on top: search and sorting, paging with a total,
+the write limit, and idempotent creates. All of it through the real HTTP layer
+with a real (in-memory) database. That is the layer where the security bugs live,
+which is why the tests go through the API instead of calling functions directly.
 
-They do not prove: performance under load, concurrent writes, anything about the
-deployed environment, or the SQLite-to-Postgres difference. I would say that
+They do not prove: performance under load, concurrent writes (the idempotency race
+is closed by a database constraint, not by a test), anything about the deployed
+environment, or the SQLite-to-Postgres difference - which is exactly why the
+`NULLS LAST` rule is written out in the query rather than left to whichever
+database happens to run it. I would say that
 plainly rather than claim full coverage. There is no coverage number here on
 purpose, because "90% coverage" is not the same as "the security rule is tested".
 
 ---
 
-## 9. Deployment: what changes on a server
+## 9. Search, sorting and paging
+
+`GET /applications` takes seven query parameters and returns an envelope instead
+of a bare list:
+
+```json
+{"items": [...], "total": 47, "limit": 20, "offset": 20, "has_more": true}
+```
+
+**Why an envelope.** A bare list cannot answer "is there another page?" without
+the client counting rows and guessing. With `total`, the page can say "showing
+21-40 of 47" and the Next button can be disabled honestly. The cost is that every
+existing client breaks, which is why the frontend and the two older list tests
+changed in the same commit.
+
+**The order of the steps** is the part to be able to explain:
+
+1. `filter(user_id == user.id)` - the ownership rule, always first
+2. the status filter, the company filter, the `q` search
+3. `query.count()` - the total, computed after the filters and before the window
+4. `order_by(...)` with `nullslast(...)`
+5. `.offset(offset).limit(limit)`
+
+Counting at step 3 rather than counting the rows returned is what makes `total`
+mean "rows you could page through". Counting before the filters would give the
+size of the table, which is a different and useless number.
+
+**NULLS LAST.** `deadline` is nullable, and the two databases disagree about where
+a NULL belongs in an ORDER BY: SQLite puts them first on an ascending sort,
+Postgres puts them last. That is exactly the difference that passes on a laptop
+and looks wrong on the deployed app. `nullslast()` writes the rule out loud, so an
+application with no deadline sits at the end of a deadline sort on both. There is
+a test for each direction.
+
+**Search.** One `OR` over three columns:
+
+```python
+or_(company.ilike(pattern), role.ilike(pattern), notes.ilike(pattern))
+```
+
+`ILIKE` is case-insensitive in both databases (for ASCII), so "zoho" finds "Zoho".
+`notes` is nullable and a NULL never matches `LIKE`, so rows with no notes drop
+out of a search - which is correct, there is nothing there to match. The pattern
+is `%term%`, which cannot use a plain index. That is fine at this size and is the
+first thing I would change: a Postgres full-text column (`to_tsvector`) or a
+trigram index would make it scale.
+
+**Offset or cursor?** I used offset, because the UI wants "page 2 of 3" and offset
+is what a Next button needs. What offset costs:
+
+- The database still walks and discards the first `offset` rows, so page 500 is
+  slower than page 1 and a huge `offset` is a cheap way to make the server work.
+  That is why `limit` is capped at 100.
+- If a row is inserted or deleted while someone is paging, rows shift between
+  pages: you see one twice, or skip one. For one person adding their own
+  applications that is a nuisance, not a bug.
+
+A cursor fixes both. The client sends the last row it saw
+(`?after=<date_applied>,<id>`) and the query becomes
+`WHERE (date_applied, id) < (:date, :id) ORDER BY date_applied DESC, id DESC
+LIMIT 20`. The database starts exactly where it left off and can use an index,
+and nothing shifts underneath. What you give up: no jumping to page 7, and the
+sort key has to be stable and unique - which is why the cursor is
+`(date_applied, id)` and not `date_applied` alone. Two applications applied on
+the same day need the id as a tiebreaker or the cursor is ambiguous. I would move
+to that when the list is big enough that page 500 exists, and I would make
+`total` an estimate instead of a `COUNT(*)` over everything.
+
+**Frontend.** The page keeps four values: `q`, `filter`, `sort`, `offset`. Every
+change to the first three resets `offset` to 0, because page 3 of a different
+search is meaningless. One detail worth mentioning: deleting the last row on the
+last page leaves the offset past the end, so `loadApplications` steps back a page
+when a page comes back empty. Otherwise you would be looking at an empty list with
+a count of 41 above it.
+
+---
+
+## 10. Rate limiting, and why the edge is the right place
+
+Four endpoints change data: create, edit, change status, delete. Each allows
+thirty calls a minute per account. Past that: `429` with `Retry-After: 34`,
+`X-RateLimit-Limit: 30`, `X-RateLimit-Remaining: 0`, and a sentence a person can
+read.
+
+**Why bother.** Every write is a transaction, and an account is a token. A leaked
+token, a retry loop in a page, or a script pointed at the API can create thousands
+of rows and keep the database busy. Authentication says who you are; it says
+nothing about how often you may ask.
+
+**Why the edge.** The textbook answer is "rate limit at the proxy, in front of the
+app", and that is where a global limit belongs. A real deployment does it in
+nginx, Cloudflare, an API gateway or the platform's own limiter, because:
+
+- it rejects the request before it costs a worker, a database connection and a
+  transaction;
+- one counter is shared by every instance, so the limit is thirty across the fleet
+  rather than thirty per box;
+- it can also cap what the app cannot see: unauthenticated floods, per-IP traffic,
+  request size.
+
+But the edge does not know who the user is without parsing the JWT, and it cannot
+tell a replay from a new write. So the limit that is about fairness - per account,
+on writes, after the idempotency lookup - lives in the app, and the per-IP limit
+belongs at the edge. Both, not either. If someone asks "why not Redis": this is one
+process on a free tier, so a dict is the honest implementation. The moment there
+are two instances the dict is wrong, and the fix is `INCR` on a Redis key with
+`EXPIRE`, or a token bucket in Lua so the refill is atomic. I would say that before
+being asked.
+
+**Sliding window, not a fixed one.** The dict holds the times of recent writes and
+drops anything older than the window. A fixed "thirty per calendar minute" would
+let a client spend thirty at 12:00:59 and thirty more at 12:01:00 - sixty in one
+second - which is the burst a limit exists to stop.
+
+**`Retry-After` is the part people forget.** A 429 without it tells the client "no"
+and leaves it guessing, so it retries immediately and makes things worse. The
+header is the number of seconds until the oldest write in the window falls out,
+rounded up: exactly when a slot frees.
+
+**What the tests prove.** That it trips; that the 429 carries `Retry-After`; that a
+refused write creates nothing; that the budget refills when the window moves (with
+a fake clock, no sleeping); that one account cannot spend another's budget; that
+reads are never limited; that the four write endpoints share one budget; and that a
+replay of an idempotent create costs nothing.
+
+---
+
+## 11. Idempotency keys
+
+`POST /applications` with `Idempotency-Key: <value>` is safe to send twice. The
+second request returns the row the first one made, with `200` and
+`Idempotent-Replay: true`, instead of creating a duplicate.
+
+**What it is for.** Two real cases, neither exotic:
+
+- a double-clicked button, or a phone that fires the submit twice;
+- a request that reached the server whose response was lost, so the client retried.
+
+POST is not idempotent: two requests, two rows. A key turns the pair into one
+operation.
+
+**How it works.**
+
+1. Look the key up in `idempotency_keys` for this user. Found: return that
+   application, with no writes at all.
+2. Not found: create the application, its first history row and the key row, and
+   commit them together.
+3. If the commit fails on the unique constraint, another request with the same key
+   won the race. Roll back - which also removes the application we were about to
+   create - read the winner's row and return it.
+
+Step 3 is what makes it correct rather than approximately correct. A
+check-then-insert without the constraint has a window where two requests both find
+nothing and both insert; the database constraint is what closes it. There is no
+test that races two threads, because the test client is synchronous. What the tests
+prove is the behaviour - same key twice, one row, same id - and the constraint is
+what I rely on for the concurrent case. I would say that plainly rather than claim
+I proved the race.
+
+**Decisions worth being asked about.**
+
+- The key is scoped per user, not globally: two people may pick the same string.
+- A replay answers `200`, not `201`, because nothing was created.
+- A replay returns the row *as it is now*, not as it was. A purist stores the
+  original response body and replays it byte for byte; I store the row id and read
+  the row, which is smaller and is what a client actually wants ("which row is
+  mine?"). The difference shows if someone edits the row between the two requests.
+- Keys are never expired. In production a periodic job would delete keys older than
+  a day, because the table only grows.
+- Deleting the application deletes its key rows, so the key is free again. The
+  alternative - a key that replays a row the user deleted - would be worse.
+- A replay does not count against the rate limit, which is why the create endpoint
+  calls the limiter after the lookup instead of declaring it as a dependency.
+
+---
+
+## 12. Deployment: what changes on a server
 
 Nothing in the code changes. Three things differ:
 
@@ -537,13 +763,13 @@ because it needs no server, and the code is identical for both - the connection
 string is the only difference. That is also my honest answer to "would you use
 SQLite in production".
 
-## 10. Interview questions, with answers
+## 13. Interview questions, with answers
 
 The questions this project invites, in the order they usually arrive. Answers are
 written the way I would say them out loud.
 
 **"Walk me through the project."**
-It is a FastAPI backend for tracking job applications, with a small frontend served by the same app. Postgres-ready SQLAlchemy models for users, applications and status history, JWT login, and every endpoint scoped to the logged-in user. It has 32 pytest tests, including one per verb proving a second user cannot touch the first user's records, and it is deployed on Render.
+It is a FastAPI backend for tracking job applications, with a small frontend served by the same app. Postgres-ready SQLAlchemy models for users, applications, status history and idempotency keys, JWT login, and every endpoint scoped to the logged-in user. The list searches company, role and notes, filters by status, sorts by date applied or deadline, and pages with a total count. The four write endpoints are rate limited per account, and creates take an idempotency key so a double submit makes one row. It has 77 pytest tests, including one per verb proving a second user cannot touch the first user's records, and it is deployed on Render with a Neon Postgres database.
 
 **"Why FastAPI?"**
 It validates request bodies from type hints, generates the OpenAPI docs
@@ -667,13 +893,19 @@ next to each row in the list", that is where I would have to eager-load with
 **"How do you run the tests?"**
 `pytest -q`. Each test gets its own in-memory database, the real database session
 is swapped out through a dependency override, and the client calls the app over
-HTTP. About 20 seconds for 32 tests.
+HTTP. About thirty seconds for 77 tests, because the rate-limit tests move a fake
+clock instead of sleeping for a minute.
 
-**"How would you add pagination?"**
-Add `limit` and `offset` query parameters with defaults and a maximum, apply them
-after the filter and before `.all()`, and return a small envelope with a total
-count. With more traffic, cursor pagination on `(date_applied, id)` beats offset,
-because offset gets slower and can skip rows when data changes underneath.
+**"How did you add pagination, and when would you switch to cursors?"**
+`limit` and `offset` with a default of 20 and a cap of 100, applied after the
+filters and before `.all()`, in an envelope with the total and `has_more`. Counting
+after the filters is what makes the total mean "rows you can page through". The
+switch to cursors happens when the offsets get big: offset makes the database walk
+and discard rows, and an insert or delete mid-session shifts rows between pages.
+A cursor is `WHERE (date_applied, id) < (:date, :id)` - the id is in the key
+because two applications can share a date - and it starts where the last page
+stopped instead of counting. You lose "jump to page 7", and `total` becomes an
+estimate.
 
 **"How would you add a proper logout?"**
 Two options. Short-lived access tokens (15 minutes) plus a refresh token stored
@@ -682,15 +914,44 @@ server-side that can be deleted, or a denylist of token ids (`jti`) checked in
 
 **"What would you change for production?"**
 Alembic migrations instead of `create_all`; Postgres instead of SQLite; refresh
-tokens and a shorter access-token lifetime; rate limiting on login; logging and
-error tracking; a `SECRET_KEY` that is refused at startup if it is the default;
-HTTPS-only with CORS restricted to the real frontend; and a CI job that runs the
-tests on every push.
+tokens and a shorter access-token lifetime; a rate limit on login per IP as well as
+per account; the write limit moved to Redis; expiry on idempotency keys; logging
+and error tracking; a `SECRET_KEY` that is refused at startup if it is the default;
+HTTPS-only with CORS restricted to the real frontend. CI already runs the tests on
+every push.
+
+**"Where does rate limiting belong?"**
+Per-IP and global limits at the edge - nginx, Cloudflare, the platform - because
+they reject before you pay for a worker and a database transaction, and one
+counter covers every instance. Per-account limits on writes in the app, because the
+edge cannot tell which user a bearer token belongs to without parsing it, and it
+cannot tell a replay from a new write. So both: a coarse limit at the edge and the
+fairness limit where the identity is. My dict works because there is one process;
+with two instances it has to be Redis `INCR` + `EXPIRE`, or a token bucket in Lua
+so the refill is atomic.
+
+**"What breaks first at a thousand users?"**
+In order. The list: `%term%` search and `offset` both make the database read rows
+it then throws away, so that is the first query to get an index or a full-text
+column. Then the rate-limit dict, which is per process and dies on restart - it
+becomes Redis. Then `COUNT(*)` on every page load, which becomes an estimate or a
+cached number. Then the free tier itself: one worker, 512MB, spins down when idle.
+Not the auth: bcrypt and a signed token scale fine to a thousand users, which is
+why I would not optimise there first.
+
+**"What is an idempotency key, and why did you add one?"**
+A value the client sends with a create so the server can tell a retry from a new
+request. It is stored per user with a unique constraint, and a second request with
+the same key returns the row the first one made instead of inserting another. It
+covers a double-clicked button and a request whose response was lost. The
+constraint is the part that makes it correct when two requests arrive at the same
+time: the loser rolls back and reads the winner's row.
 
 **"What is the weakest part of this project?"**
-It has no frontend beyond the docs page, no pagination, and the free-tier
-deployment loses its database on redeploy. I would rather say that than claim it
-is finished.
+The rate limit lives in one process's memory, so it is wrong the moment there are
+two instances; keys are never expired; the search cannot use an index; and the
+free tier spins down when idle, so the first request of the day takes a minute. I
+would rather say those than claim it is finished.
 
 **"Did you write this yourself?"**
 I used an AI assistant for the first draft and then went through it file by file
@@ -701,27 +962,39 @@ is set twice.
 
 ---
 
-## 11. Five-minute demo, if you are asked to show it live
+## 14. Five-minute demo, if you are asked to show it live
 
 1. Open the live URL. Say what it is in one sentence. Sign up, then add two
    applications in the form.
-2. Move one to `interview` with the button. Open its history and point at the two
+2. Type a word from one of them in the search box and show the list narrow to it,
+   then clear it. Change Sort to "Deadline soonest" and point at the rows with no
+   deadline sitting at the bottom. Page forward and point at "showing 1-20 of N".
+3. Move one to `interview` with the button. Open its history and point at the two
    rows.
-3. Say the token line before he asks: "the token is in localStorage, so an XSS
+4. Say the token line before he asks: "the token is in localStorage, so an XSS
    bug would leak it; the fix is an HttpOnly cookie plus CSRF protection."
-4. Open `/docs` and show that the same API is there, with the bearer token.
-5. Say the ownership line: "create a second account and try to read the first
+5. Open `/docs`, show the same API there with the bearer token, and the
+   `429` response on the write endpoints.
+6. Say the ownership line: "create a second account and try to read the first
    account's application: it is a 404, and there is a test for it."
-6. Show `pytest -q` output in the repo.
-7. Stop there. Do not tour every file unless asked.
+7. Say the limits line: "thirty writes a minute per account, a sliding window in
+   memory; at two instances it becomes Redis." Then the idempotency line: "send
+   the same key twice, you get the same row back."
+8. Show `pytest -q` output in the repo.
+9. Stop there. Do not tour every file unless asked.
 
-## 12. Things deliberately not built
+## 15. Things deliberately not built
 
 Each of these has a one-line answer ready:
 
 - **A separate frontend build** - no framework, no bundler, no `node_modules`.
   The three static files are served exactly as they are.
 - **Refresh tokens** - would be the next thing, and I know how I would do it.
+- **Cursor pagination** - offset is enough until the list is big; section 9 says
+  exactly when and how I would switch.
+- **A shared rate-limit store** - Redis instead of a dict in one process.
+- **Expiring idempotency keys** - the table only grows today.
+- **A full-text or trigram index** - the search is a `%like%` scan.
 - **Migrations** - `create_all` is enough for a project with no live users.
 - **Roles and admin** - every account is equal, so there is nothing to model.
 - **File uploads for resumes** - adds storage and file-type validation, and no

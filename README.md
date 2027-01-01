@@ -2,7 +2,9 @@
 
 A small app for keeping track of job applications: company, role, where you
 applied, when, the current status, the deadline, notes, and a history of every
-status change. FastAPI, SQLAlchemy and SQLite on the server, with real JWT
+status change. The list searches, sorts and pages; the write endpoints are rate
+limited per account, and creating an application twice with the same key does not
+make two rows. FastAPI, SQLAlchemy and SQLite on the server, with real JWT
 authentication, so each account only ever sees its own applications. The
 frontend is plain HTML, CSS and JavaScript served by that same app: no
 framework, no build step, no CDN.
@@ -21,7 +23,10 @@ for what the free tier does and does not keep).
 - Sign up with an email and password (passwords are stored as bcrypt hashes, never as text)
 - Log in and receive a JWT access token
 - Create, read, update and delete your own applications, from a page in the browser or from `curl`
-- Filter your list by status, or search by company name
+- Search the list by company, role or notes, filter it by status, and sort it by date applied or deadline
+- Page through the list twenty rows at a time, with the total count so the page can say "showing 1-20 of 47"
+- Rate limit: thirty writes a minute per account, then a 429 with a `Retry-After` header
+- Send an `Idempotency-Key` header when creating, so a double-clicked button or a retried request cannot make two identical rows
 - Move an application through statuses (applied, screening, interview, offer, rejected, withdrawn) with a button, and keep a history of every move
 - Open one application's status history without leaving the page
 - Every endpoint that touches an application checks that it belongs to the logged-in user
@@ -65,8 +70,8 @@ start. Delete the file to start over.
 | POST | `/auth/signup` | no | Create an account: `{"email", "password"}` |
 | POST | `/auth/login` | no | Log in, returns `{"access_token", "token_type"}` |
 | GET | `/auth/me` | yes | The logged-in user |
-| POST | `/applications` | yes | Create an application |
-| GET | `/applications` | yes | List mine. Optional `?status=interview`, `?company=zoho` |
+| POST | `/applications` | yes | Create an application. Optional `Idempotency-Key` header |
+| GET | `/applications` | yes | One page of mine: `?q=zoho&status=interview&sort_by=deadline&order=asc&limit=20&offset=0` |
 | GET | `/applications/{id}` | yes | One of mine |
 | PATCH | `/applications/{id}` | yes | Edit fields (company, role, source, date_applied, deadline, notes) |
 | PATCH | `/applications/{id}/status` | yes | Change status, writes a history row |
@@ -74,6 +79,21 @@ start. Delete the file to start over.
 | DELETE | `/applications/{id}` | yes | Delete one of mine (204 No Content) |
 
 "Auth: yes" means the request needs a header `Authorization: Bearer <token>`.
+
+`GET /applications` returns an envelope, not a bare list:
+
+```json
+{"items": [...], "total": 47, "limit": 20, "offset": 20, "has_more": true}
+```
+
+`q` searches company, role and notes together (case-insensitive). `sort_by` is
+`date_applied` (the default) or `deadline`; `order` is `desc` (the default) or
+`asc`; applications with no deadline always sort last. `limit` is capped at 100.
+
+The four endpoints that change data (`POST /applications`, both `PATCH`es and
+`DELETE`) allow thirty calls a minute per account. Past that they answer `429`
+with `Retry-After: <seconds>`, `X-RateLimit-Limit` and `X-RateLimit-Remaining: 0`.
+Two of those knobs are environment variables (see [Deployment](#deployment)).
 
 ### Example
 
@@ -95,8 +115,8 @@ curl -X POST http://127.0.0.1:8000/applications \
   -H 'Content-Type: application/json' \
   -d '{"company": "Zoho", "role": "Backend Intern", "source": "LinkedIn", "date_applied": "2026-12-20"}'
 
-# list them, filtered
-curl "http://127.0.0.1:8000/applications?status=applied" \
+# list them, filtered and searched
+curl "http://127.0.0.1:8000/applications?q=zoho&status=applied&limit=20&offset=0" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
@@ -106,13 +126,21 @@ curl "http://127.0.0.1:8000/applications?status=applied" \
 python3 -m pytest -q
 ```
 
-32 tests. They cover sign-up and login, bad and expired tokens, and the
+77 tests. They cover sign-up and login, bad and expired tokens, and the
 ownership rule: a second user cannot read, edit, change the status of, read the
 history of, or delete the first user's application, and their list never
-contains it. The last two are about the frontend: that `/` serves the app page
-and that the CSS and JavaScript come back. They do not run the JavaScript, which
-is why the deployed URL gets clicked through by hand (see
-[The frontend](#the-frontend)).
+contains it. Then one file per thing added on top of the CRUD:
+
+- `tests/test_search.py` - search by company, role and notes, combined with the status filter, and the two sort columns with missing deadlines last
+- `tests/test_pagination.py` - the envelope, the window, the total, `has_more`, and a walk over every page that proves no row is repeated or skipped
+- `tests/test_rate_limit.py` - the limit trips, the 429 carries `Retry-After`, the window resets, the budget is per user, and a replay is free
+- `tests/test_idempotency.py` - the same key twice makes one row, different keys make two, and the key belongs to the account that used it
+
+The rate-limit tests move a fake clock instead of sleeping, so the whole suite
+still runs in about thirty seconds. The last frontend test checks that `/`
+serves the page with the search box, the sort choice and the pager. They do not
+run the JavaScript, which is why the deployed URL gets clicked through by hand
+(see [The frontend](#the-frontend)).
 
 GitHub Actions runs the same suite on every push (`.github/workflows/tests.yml`).
 
@@ -139,6 +167,10 @@ Environment variables:
 | `SECRET_KEY` | `dev-only-secret-change-me` | Signs the JWTs. Must be a long random string in production. |
 | `DATABASE_URL` | `sqlite:///./jobtracker.db` | Any SQLAlchemy URL, including `postgresql://...` |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `720` | How long a login lasts |
+| `RATE_LIMIT_WRITES` | `30` | Writes allowed per account per window |
+| `RATE_LIMIT_WINDOW_SECONDS` | `60` | Length of that window |
+| `PAGE_SIZE_DEFAULT` | `20` | Rows in a page when the client does not ask |
+| `PAGE_SIZE_MAX` | `100` | The largest page a client may ask for |
 
 ## How it is built
 
@@ -151,6 +183,7 @@ app/
   schemas.py       request and response shapes
   security.py      password hashing and JWT create/decode
   deps.py          get_current_user
+  ratelimit.py     the per-user write limit (a sliding window in memory)
   routers/
     auth.py        signup, login, me
     applications.py the CRUD endpoints
@@ -160,9 +193,13 @@ app/
     style.css      the styling, mobile first
 ```
 tests/
-  conftest.py      fresh in-memory database per test
+  conftest.py      fresh in-memory database and write budget per test
   test_auth.py     auth tests
   test_applications.py  CRUD + ownership tests
+  test_search.py   search and sorting
+  test_pagination.py    pages, totals and has_more
+  test_rate_limit.py    the write limit, with a fake clock
+  test_idempotency.py   the same key twice makes one row
   test_frontend.py the page and its assets are served
 ```
 
@@ -182,8 +219,12 @@ and no CORS to configure: the page and the API share one origin.
 - `style.css` - mobile first: one column by default, two columns for the form
   fields once the screen is wider than about 540px.
 
-What it does: sign up, log in, add an application, list them (filterable by
-status), move one along with a button, open its status history, delete one. An
+What it does: sign up, log in, add an application, list them (searchable by
+company, role or notes, filterable by status, sortable by date applied or
+deadline, one page of twenty at a time with a Previous/Next pair), move one along
+with a button, open its status history, delete one. The add form sends an
+`Idempotency-Key` per submission, and a rate-limited write shows the API's own
+sentence in the banner. An
 empty list says so instead of showing a blank page, and a failure is a sentence
 from the API (`Email already registered`, `password: String should have at least
 8 characters`) rather than a silent nothing.

@@ -81,22 +81,49 @@
 
         <div class="list-head">
           <h2 id="list-title">Your applications</h2>
-          <label class="filter">
-            Status
-            <select id="filter">
-              <option value="">All</option>
-              <option value="applied">applied</option>
-              <option value="screening">screening</option>
-              <option value="interview">interview</option>
-              <option value="offer">offer</option>
-              <option value="rejected">rejected</option>
-              <option value="withdrawn">withdrawn</option>
-            </select>
-          </label>
+          <div class="controls">
+            <label class="filter">
+              Search
+              <input
+                id="search"
+                type="search"
+                maxlength="200"
+                placeholder="Company, role or notes"
+                autocomplete="off"
+              />
+            </label>
+            <label class="filter">
+              Status
+              <select id="filter">
+                <option value="">All</option>
+                <option value="applied">applied</option>
+                <option value="screening">screening</option>
+                <option value="interview">interview</option>
+                <option value="offer">offer</option>
+                <option value="rejected">rejected</option>
+                <option value="withdrawn">withdrawn</option>
+              </select>
+            </label>
+            <label class="filter">
+              Sort
+              <select id="sort">
+                <option value="date_applied:desc">Newest applied</option>
+                <option value="date_applied:asc">Oldest applied</option>
+                <option value="deadline:asc">Deadline soonest</option>
+                <option value="deadline:desc">Deadline latest</option>
+              </select>
+            </label>
+          </div>
         </div>
 
         <p id="empty" class="empty" hidden></p>
         <ul id="list" class="list"></ul>
+
+        <div id="pager" class="pager" hidden>
+          <button id="prev" class="ghost small" type="button">Previous</button>
+          <span id="range" class="range"></span>
+          <button id="next" class="ghost small" type="button">Next</button>
+        </div>
       </section>
     </main>
 

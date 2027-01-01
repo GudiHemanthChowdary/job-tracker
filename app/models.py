@@ -1,13 +1,15 @@
 """The database tables, as Python classes.
 
-users        one row per account
-applications one row per job application, owned by a user
-status_events the history of status changes for one application
+users           one row per account
+applications    one row per job application, owned by a user
+status_events   the history of status changes for one application
+idempotency_keys which create requests we have already answered, so a double
+                 submit does not make two rows
 """
 
 from datetime import date, datetime
 
-from sqlalchemy import Date, DateTime, ForeignKey, String, Text, func
+from sqlalchemy import Date, DateTime, ForeignKey, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .database import Base
@@ -55,6 +57,22 @@ class Application(Base):
         cascade="all, delete-orphan",
         order_by="StatusEvent.changed_at",
     )
+
+
+class IdempotencyKey(Base):
+    __tablename__ = "idempotency_keys"
+
+    # One row per (user, key). The unique constraint is the real guarantee: if
+    # two identical requests race, the database refuses the second insert and
+    # the endpoint can go and read the row the winner made.
+    __table_args__ = (UniqueConstraint("user_id", "key", name="uq_idempotency_user_key"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    key: Mapped[str] = mapped_column(String(80))
+    # The application this key was first used to create.
+    application_id: Mapped[int] = mapped_column(ForeignKey("applications.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
 class StatusEvent(Base):

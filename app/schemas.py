@@ -49,6 +49,18 @@ class ApplicationCreate(BaseModel):
     notes: str | None = None
 
 
+class SortField(str, Enum):
+    """The two columns the list can be ordered by."""
+
+    date_applied = "date_applied"
+    deadline = "deadline"
+
+
+class SortOrder(str, Enum):
+    asc = "asc"
+    desc = "desc"
+
+
 class ApplicationUpdate(BaseModel):
     """Every field is optional: only the fields you send are changed."""
 
@@ -85,3 +97,18 @@ class ApplicationOut(BaseModel):
     notes: str | None
     created_at: datetime
     updated_at: datetime
+
+
+class ApplicationPage(BaseModel):
+    """One page of the list, plus what a client needs to ask for the next one.
+
+    A plain list would leave the client guessing whether more rows exist, so the
+    list endpoint returns this envelope instead: the rows, the total that match
+    the filters, and the limit and offset that produced this page.
+    """
+
+    items: list[ApplicationOut]
+    total: int
+    limit: int
+    offset: int
+    has_more: bool

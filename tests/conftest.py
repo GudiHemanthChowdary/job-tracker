@@ -10,8 +10,24 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app import config, ratelimit
 from app.database import Base, get_db
 from app.main import app
+
+
+@pytest.fixture(autouse=True)
+def write_budget(monkeypatch):
+    """A fresh, generous write budget for every test.
+
+    The rate limiter counts writes in module memory, so without this a test that
+    creates thirty rows would trip the limit meant for a minute of clicking, and
+    the counts would leak into the next test. The rate-limit tests set their own
+    small limit on top of this, and move the clock instead of sleeping.
+    """
+    monkeypatch.setattr(config, "RATE_LIMIT_WRITES", 1000)
+    ratelimit.reset()
+    yield
+    ratelimit.reset()
 
 
 @pytest.fixture()
@@ -49,6 +65,9 @@ def make_user(client):
 
         response = client.post("/auth/login", json={"email": email, "password": password})
         assert response.status_code == 200, response.text
+
+        # Each login is a write-free call, but the write budget is per user id and
+        # this fixture is called once per test, so nothing to reset here.
 
         return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
